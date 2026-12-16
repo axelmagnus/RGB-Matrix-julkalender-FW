@@ -3,6 +3,7 @@ import os
 import random
 import socketpool
 import time
+import gc
 import wifi
 import adafruit_ntp
 from adafruit_matrixportal.matrix import Matrix
@@ -180,7 +181,7 @@ def select_icon(new_idx):
 
 
 def update_fade(now):
-    global idx, fade_level, fade_direction, last_fade_step, last_icon_change
+    global idx, fade_level, fade_direction, last_fade_step
     if fade_direction == 0 or now - last_fade_step < 0.05:
         return
 
@@ -194,7 +195,6 @@ def update_fade(now):
         fade_direction = 1
     elif fade_direction == 1 and fade_level == 8:
         fade_direction = 0
-        last_icon_change = now
         if pending_idx != idx:
             fade_direction = -1
 
@@ -360,20 +360,412 @@ def update_snow(now):
         previous_flake_pixels.append((px, py))
 
 
+PROGRAM_NAMES = ("Advent Calendar", "Game of Life", "Rainbow", "Ripples", "Collision")
+PROGRAM_DURATION = 20.0
+ICON_CYCLE_INTERVAL = 10.0
+GAME_MAX_AGE = 15
+ripple_distance_lut = None
+GAME_FONT = {
+    " ": ("0000", "0000", "0000", "0000", "0000"),
+    "A": ("0110", "1001", "1111", "1001", "1001"),
+    "E": ("1111", "1000", "1110", "1000", "1111"),
+    "F": ("1111", "1000", "1110", "1000", "1000"),
+    "G": ("0111", "1000", "1011", "1001", "0111"),
+    "I": ("1111", "0010", "0010", "0010", "1111"),
+    "K": ("1001", "1010", "1100", "1010", "1001"),
+    "L": ("1000", "1000", "1000", "1000", "1111"),
+    "M": ("1001", "1111", "1111", "1001", "1001"),
+    "N": ("1001", "1101", "1011", "1001", "1001"),
+    "O": ("0110", "1001", "1001", "1001", "0110"),
+    "P": ("1110", "1001", "1110", "1000", "1000"),
+    "T": ("1111", "0010", "0010", "0010", "0010"),
+    "U": ("1001", "1001", "1001", "1001", "0110"),
+}
+advent_brightness = display.brightness
+mode_state = None
+program_index = 0
+program_started = time.monotonic()
+calendar_locked = False
+
+
+def seed_game_cells(text_bitmap):
+    cells = [[0] * 64 for _ in range(32)]
+    text_bitmap.fill(0)
+    for text, top in (("PAULI TEKNIK", 8), ("GAME OF LIFE", 19)):
+        left = (64 - (len(text) * 5 - 1)) // 2
+        for letter in text:
+            for row, pattern in enumerate(GAME_FONT[letter]):
+                for column, pixel in enumerate(pattern):
+                    if pixel == "1":
+                        cells[top + row][left + column] = 1
+                        text_bitmap[left + column, top + row] = 1
+            left += 5
+
+    added = 0
+    while added < 100:
+        x = random.randrange(64)
+        y = random.randrange(32)
+        if not cells[y][x]:
+            cells[y][x] = 1
+            added += 1
+
+    return cells
+
+
+def next_game_generation(cells):
+    next_cells = [[0] * 64 for _ in range(32)]
+    living = 0
+    for y in range(32):
+        for x in range(64):
+            neighbors = 0
+            for dy in (-1, 0, 1):
+                ny = y + dy
+                if 0 <= ny < 32:
+                    for dx in (-1, 0, 1):
+                        nx = x + dx
+                        if (dx or dy) and 0 <= nx < 64 and cells[ny][nx]:
+                            neighbors += 1
+            previous_age = cells[y][x]
+            if neighbors == 3 or (previous_age and neighbors == 2):
+                age = min(previous_age + 1, GAME_MAX_AGE) if previous_age else 1
+                living += 1
+            else:
+                age = 0
+            next_cells[y][x] = age
+    return next_cells, living
+
+
+def game_pattern_signature(cells):
+    return bytes(1 if age else 0 for row in cells for age in row)
+
+
+def enter_game_of_life(now):
+    bitmap = displayio.Bitmap(64, 32, GAME_MAX_AGE + 1)
+    palette = displayio.Palette(GAME_MAX_AGE + 1)
+    palette[0] = 0x000000
+    for age in range(1, GAME_MAX_AGE + 1):
+        palette[age] = rainbowio.colorwheel(age * 17)
+
+    text_bitmap = displayio.Bitmap(64, 32, 2)
+    text_palette = displayio.Palette(2)
+    text_palette[0] = 0x000000
+    text_palette.make_transparent(0)
+    text_palette[1] = 0xA000FF
+    group = displayio.Group()
+    group.append(displayio.TileGrid(bitmap, pixel_shader=palette))
+    text_grid = displayio.TileGrid(text_bitmap, pixel_shader=text_palette)
+    group.append(text_grid)
+    cells = seed_game_cells(text_bitmap)
+    for y in range(32):
+        for x in range(64):
+            bitmap[x, y] = cells[y][x]
+    return {
+        "group": group,
+        "bitmap": bitmap,
+        "text_bitmap": text_bitmap,
+        "text_grid": text_grid,
+        "cells": cells,
+        "intro_until": now + 1.5,
+        "next_generation_at": now + 1.5,
+        "previous_pattern": game_pattern_signature(cells),
+        "two_back_pattern": None,
+        "repeat_count": 0,
+    }
+
+
+def update_game_of_life(now):
+    state = mode_state
+    if now < state["intro_until"]:
+        return
+    state["text_grid"].hidden = True
+    if now < state["next_generation_at"]:
+        return
+    state["next_generation_at"] = now + 0.12
+    cells, living = next_game_generation(state["cells"])
+    bitmap = state["bitmap"]
+    for y in range(32):
+        for x in range(64):
+            bitmap[x, y] = cells[y][x]
+    current_pattern = game_pattern_signature(cells)
+    if current_pattern == state["previous_pattern"] or current_pattern == state["two_back_pattern"]:
+        state["repeat_count"] += 1
+    else:
+        state["repeat_count"] = 0
+    state["two_back_pattern"] = state["previous_pattern"]
+    state["previous_pattern"] = current_pattern
+    state["cells"] = cells
+
+    if living == 0 or state["repeat_count"] > 10:
+        state["cells"] = seed_game_cells(state["text_bitmap"])
+        for y in range(32):
+            for x in range(64):
+                bitmap[x, y] = state["cells"][y][x]
+        state["text_grid"].hidden = False
+        state["intro_until"] = now + 1.5
+        state["next_generation_at"] = now + 1.5
+        state["previous_pattern"] = game_pattern_signature(state["cells"])
+        state["two_back_pattern"] = None
+        state["repeat_count"] = 0
+
+
+def enter_rainbow():
+    bitmap = displayio.Bitmap(64, 32, 256)
+    palette = displayio.Palette(256)
+    for y in range(32):
+        for x in range(64):
+            bitmap[x, y] = (x * 4 + y * 2) & 0xFF
+    group = displayio.Group()
+    group.append(displayio.TileGrid(bitmap, pixel_shader=palette))
+    return {"group": group, "palette": palette, "offset": 0, "last_update": 0}
+
+
+def update_rainbow(now):
+    state = mode_state
+    steps = int((now - state["last_update"]) / 0.03)
+    if steps <= 0:
+        return
+    state["last_update"] += steps * 0.03
+    state["offset"] = (state["offset"] + steps * 2) & 0xFF
+    for i in range(256):
+        state["palette"][i] = rainbowio.colorwheel((i + state["offset"]) & 0xFF)
+
+
+def enter_ripples():
+    global ripple_distance_lut
+    bitmap_a = displayio.Bitmap(64, 32, 256)
+    bitmap_b = displayio.Bitmap(64, 32, 256)
+    palette = displayio.Palette(256)
+    for i in range(256):
+        palette[i] = rainbowio.colorwheel(i)
+    grid_a = displayio.TileGrid(bitmap_a, pixel_shader=palette)
+    grid_b = displayio.TileGrid(bitmap_b, pixel_shader=palette)
+    grid_b.hidden = True
+    group = displayio.Group()
+    group.append(grid_a)
+    group.append(grid_b)
+    if ripple_distance_lut is None:
+        ripple_distance_lut = bytearray(22001)
+        for i in range(len(ripple_distance_lut)):
+            ripple_distance_lut[i] = int(math.sqrt(i) * 8) & 0xFF
+    return {
+        "group": group,
+        "bitmaps": (bitmap_a, bitmap_b),
+        "grids": (grid_a, grid_b),
+        "front": 0,
+        "distance_lut": ripple_distance_lut,
+        "x1": 10.0,
+        "y1": 8.0,
+        "vx1": 35.0,
+        "vy1": 22.5,
+        "x2": 53.0,
+        "y2": 24.0,
+        "vx2": -27.5,
+        "vy2": -30.0,
+        "frame": 0.0,
+        "last_update": 0.0,
+    }
+
+
+def update_ripples(now):
+    state = mode_state
+    delta = now - state["last_update"]
+    if delta < 0.03:
+        return
+    state["last_update"] = now
+    front = state["front"]
+    back = 1 - front
+    bitmap = state["bitmaps"][back]
+    distance_lut = state["distance_lut"]
+    x1, y1 = state["x1"], state["y1"]
+    x2, y2 = state["x2"], state["y2"]
+    phase = int(state["frame"] * 5)
+    for y in range(32):
+        dy1 = y - y1
+        dy2 = y - y2
+        for x in range(64):
+            dx1 = x - x1
+            dx2 = x - x2
+            d1 = dx1 * dx1 + dy1 * dy1
+            d2 = dx2 * dx2 + dy2 * dy2
+            if d1 < d2:
+                hue = (distance_lut[int(d1 * 4)] - phase) & 0xFF
+            else:
+                hue = (distance_lut[int(d2 * 4)] - phase + 128) & 0xFF
+            bitmap[x, y] = hue
+
+    state["grids"][front].hidden = True
+    state["grids"][back].hidden = False
+    state["front"] = back
+
+    for particle in (1, 2):
+        x_key, y_key = "x" + str(particle), "y" + str(particle)
+        vx_key, vy_key = "vx" + str(particle), "vy" + str(particle)
+        state[x_key] += state[vx_key] * delta
+        state[y_key] += state[vy_key] * delta
+        if state[x_key] < 2 or state[x_key] > 61:
+            state[vx_key] = -state[vx_key]
+        if state[y_key] < 2 or state[y_key] > 29:
+            state[vy_key] = -state[vy_key]
+    state["frame"] += delta / 0.02
+
+
+COLLISION_FRAME_INTERVAL = 0.04
+COLLISION_CURVATURES = (
+    0.008, -0.014, 0.025, -0.035, 0.048, -0.060, 0.075, -0.090,
+    -0.006, 0.012, -0.020, 0.032, -0.045, 0.058, -0.072, 0.085,
+)
+
+
+def put_collision_pixel(bitmap, x, y, color):
+    x = int(round(x))
+    y = int(round(y))
+    if 0 <= x < 64 and 0 <= y < 32:
+        bitmap[x, y] = color
+
+
+def collision_position(particle, age):
+    vx, vy, curvature, _ = particle
+    if abs(curvature) < 0.001:
+        return 32 + vx * age, 16 + vy * age
+    angle = curvature * age
+    sine = math.sin(angle)
+    cosine = math.cos(angle)
+    x = 32 + (vx * sine + vy * (cosine - 1)) / curvature
+    y = 16 + (vx * (1 - cosine) + vy * sine) / curvature
+    return x, y
+
+
+def draw_collision_line(bitmap, x0, y0, x1, y1, color):
+    steps = max(1, int(max(abs(x1 - x0), abs(y1 - y0)) * 2))
+    for step in range(steps + 1):
+        fraction = step / steps
+        put_collision_pixel(
+            bitmap,
+            x0 + (x1 - x0) * fraction,
+            y0 + (y1 - y0) * fraction,
+            color,
+        )
+
+
+def create_collision_particles():
+    curvatures = list(COLLISION_CURVATURES)
+    for index in range(len(curvatures) - 1, 0, -1):
+        swap_index = random.randrange(index + 1)
+        curvatures[index], curvatures[swap_index] = (
+            curvatures[swap_index],
+            curvatures[index],
+        )
+
+    angle_offset = random.random() * 2 * math.pi
+    particles = []
+    for index, curvature in enumerate(curvatures):
+        angle = angle_offset + index * 2 * math.pi / len(curvatures)
+        angle += (random.random() - 0.5) * 0.3
+        speed = (0.38 + (index % 4) * 0.10) * 2.4
+        vx = math.cos(angle) * speed
+        vy = math.sin(angle) * speed
+        color = 2 if curvature > 0 else 3
+        particles.append((vx, vy, curvature, color))
+    return particles
+
+
+def enter_collision():
+    palette = displayio.Palette(16)
+    palette[0] = 0x000000
+    palette[1] = 0x304050
+    palette[2] = 0x36C7FF
+    palette[3] = 0xFF72D2
+    palette[4] = 0xFFFFFF
+    palette[15] = 0xFFFFFF
+    detector = displayio.Bitmap(64, 32, 16)
+    particles_bitmap = displayio.Bitmap(64, 32, 16)
+    for y in range(32):
+        for x in range(64):
+            dx, dy = x - 32, y - 16
+            distance_squared = dx * dx + dy * dy
+            for radius in (5, 10, 15):
+                if abs(distance_squared - radius * radius) <= radius:
+                    detector[x, y] = 1
+                    break
+    group = displayio.Group()
+    group.append(displayio.TileGrid(detector, pixel_shader=palette))
+    group.append(displayio.TileGrid(particles_bitmap, pixel_shader=palette))
+    return {
+        "group": group,
+        "particles_bitmap": particles_bitmap,
+        "particles": create_collision_particles(),
+        "start": time.monotonic(),
+        "last_frame": -1,
+    }
+
+
+def update_collision(now):
+    state = mode_state
+    frame = int((now - state["start"]) / COLLISION_FRAME_INTERVAL) % 140
+    if frame == state["last_frame"]:
+        return
+    bitmap = state["particles_bitmap"]
+    if frame < state["last_frame"]:
+        bitmap.fill(0)
+        state["particles"] = create_collision_particles()
+    state["last_frame"] = frame
+    if frame < 55:
+        left_x = 4 + frame * 0.5
+        right_x = 59 - frame * 0.5
+        for trail in range(1, 5):
+            put_collision_pixel(bitmap, left_x - trail, 16, 1)
+            put_collision_pixel(bitmap, right_x + trail, 16, 1)
+        put_collision_pixel(bitmap, left_x, 16, 15)
+        put_collision_pixel(bitmap, right_x, 16, 4)
+    elif frame < 62:
+        radius = frame - 54
+        put_collision_pixel(bitmap, 32, 16, 15)
+        for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1),
+                       (1, 1), (-1, 1), (1, -1), (-1, -1)):
+            put_collision_pixel(bitmap, 32 + dx * radius, 16 + dy * radius, 15)
+    else:
+        age = frame - 62
+        for particle in state["particles"]:
+            x0, y0 = collision_position(particle, max(0, age - 1))
+            x1, y1 = collision_position(particle, age)
+            draw_collision_line(bitmap, x0, y0, x1, y1, particle[3])
+            if age == 0 or age % 3 == 0:
+                put_collision_pixel(bitmap, x1, y1, 15 if age % 9 == 0 else 4)
+
+
+def switch_program(new_index, now):
+    global mode_state, program_index, program_started, last_icon_change
+    new_index %= len(PROGRAM_NAMES)
+    display.root_group = displayio.Group()
+    mode_state = None
+    gc.collect()
+    program_index = new_index
+    program_started = now
+    if new_index == 0:
+        display.brightness = advent_brightness
+        display.root_group = root_group
+        select_icon(idx + 1)
+        last_icon_change = now
+    else:
+        display.brightness = 0.3
+        if new_index == 1:
+            mode_state = enter_game_of_life(now)
+        elif new_index == 2:
+            mode_state = enter_rainbow()
+            mode_state["last_update"] = now
+        elif new_index == 3:
+            mode_state = enter_ripples()
+            mode_state["last_update"] = now
+        else:
+            mode_state = enter_collision()
+            mode_state["start"] = now
+        display.root_group = mode_state["group"]
+    print("Program:", PROGRAM_NAMES[program_index])
+
+
 idx = 0
 serial = usb_cdc.console
 
-button_up = digitalio.DigitalInOut(board.BUTTON_UP)
-button_up.switch_to_input(pull=digitalio.Pull.UP)
-button_down = digitalio.DigitalInOut(board.BUTTON_DOWN)
-button_down.switch_to_input(pull=digitalio.Pull.UP)
-
-up_raw = button_up.value
-up_stable = up_raw
-up_changed_at = time.monotonic()
-down_raw = button_down.value
-down_stable = down_raw
-down_changed_at = time.monotonic()
 last_icon_change = time.monotonic()
 last_days = None
 pending_idx = idx
@@ -382,56 +774,52 @@ fade_direction = 0
 last_fade_step = time.monotonic()
 
 while True:
-    d = days_until_christmas()
-    if d != last_days:
-        countdown_labels[0].text = str(d)
-        last_days = d
-
     now = time.monotonic()
-    hue = rainbowio.colorwheel(int(now * 5) & 0xFF)
-    pulse = 0.25 + 0.75 * ((math.sin(now * 2.2) + 1) / 2)
-    red = int(((hue >> 16) & 0xFF) * pulse)
-    green = int(((hue >> 8) & 0xFF) * pulse)
-    blue = int((hue & 0xFF) * pulse)
-    text_color = (red << 16) | (green << 8) | blue
-    for label in countdown_labels:
-        label.color = text_color
-    update_snow(now)
-
-    if fade_direction == 0 and now - last_icon_change >= 2:
-        select_icon(idx + 1)
-
-    reading = button_up.value
-    if reading != up_raw:
-        up_raw = reading
-        up_changed_at = now
-    elif reading != up_stable and now - up_changed_at >= 0.04:
-        up_stable = reading
-        if not up_stable:
-            select_icon(idx - 1)
-
-    reading = button_down.value
-    if reading != down_raw:
-        down_raw = reading
-        down_changed_at = now
-    elif reading != down_stable and now - down_changed_at >= 0.04:
-        down_stable = reading
-        if not down_stable:
-            select_icon(idx + 1)
+    if now - program_started >= PROGRAM_DURATION:
+        switch_program(program_index + 1, now)
 
     if serial.in_waiting > 0:
         data = serial.read(serial.in_waiting)
         if data:
             if b"\x04" in data:
                 supervisor.reload()
-            text = data.decode("utf-8").strip()
-            try:
-                num = int(text)
-                if 0 <= num <= 15:
-                    select_icon(num)
-            except ValueError:
-                if "n" in text.lower():
-                    select_icon(idx + 1)
+            if program_index == 0:
+                text = data.decode("utf-8").strip()
+                try:
+                    num = int(text)
+                    if 0 <= num <= 15:
+                        select_icon(num)
+                except ValueError:
+                    if "n" in text.lower():
+                        select_icon(idx + 1)
 
-    update_fade(now)
+    if program_index == 0:
+        d = days_until_christmas()
+        if d != last_days:
+            countdown_labels[0].text = str(d)
+            last_days = d
+
+        hue = rainbowio.colorwheel(int(now * 5) & 0xFF)
+        pulse = 0.25 + 0.75 * ((math.sin(now * 2.2) + 1) / 2)
+        red = int(((hue >> 16) & 0xFF) * pulse)
+        green = int(((hue >> 8) & 0xFF) * pulse)
+        blue = int((hue & 0xFF) * pulse)
+        text_color = (red << 16) | (green << 8) | blue
+        for label in countdown_labels:
+            label.color = text_color
+        update_snow(now)
+
+        if fade_direction == 0 and now - last_icon_change >= ICON_CYCLE_INTERVAL:
+            select_icon(idx + 1)
+            last_icon_change = now
+        update_fade(now)
+    elif program_index == 1:
+        update_game_of_life(now)
+    elif program_index == 2:
+        update_rainbow(now)
+    elif program_index == 3:
+        update_ripples(now)
+    else:
+        update_collision(now)
+
     time.sleep(0.05)
