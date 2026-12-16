@@ -579,6 +579,7 @@ def update_ripples(now):
     x1, y1 = state["x1"], state["y1"]
     x2, y2 = state["x2"], state["y2"]
     phase = int(state["frame"] * 5)
+    max_distance_index = len(distance_lut) - 1
     for y in range(32):
         dy1 = y - y1
         dy2 = y - y2
@@ -588,9 +589,11 @@ def update_ripples(now):
             d1 = dx1 * dx1 + dy1 * dy1
             d2 = dx2 * dx2 + dy2 * dy2
             if d1 < d2:
-                hue = (distance_lut[int(d1 * 4)] - phase) & 0xFF
+                distance_index = min(int(d1 * 4), max_distance_index)
+                hue = (distance_lut[distance_index] - phase) & 0xFF
             else:
-                hue = (distance_lut[int(d2 * 4)] - phase + 128) & 0xFF
+                distance_index = min(int(d2 * 4), max_distance_index)
+                hue = (distance_lut[distance_index] - phase + 128) & 0xFF
             bitmap[x, y] = hue
 
     state["grids"][front].hidden = True
@@ -602,10 +605,18 @@ def update_ripples(now):
         vx_key, vy_key = "vx" + str(particle), "vy" + str(particle)
         state[x_key] += state[vx_key] * delta
         state[y_key] += state[vy_key] * delta
-        if state[x_key] < 2 or state[x_key] > 61:
-            state[vx_key] = -state[vx_key]
-        if state[y_key] < 2 or state[y_key] > 29:
-            state[vy_key] = -state[vy_key]
+        if state[x_key] < 2:
+            state[x_key] = 2
+            state[vx_key] = abs(state[vx_key])
+        elif state[x_key] > 61:
+            state[x_key] = 61
+            state[vx_key] = -abs(state[vx_key])
+        if state[y_key] < 2:
+            state[y_key] = 2
+            state[vy_key] = abs(state[vy_key])
+        elif state[y_key] > 29:
+            state[y_key] = 29
+            state[vy_key] = -abs(state[vy_key])
     state["frame"] += delta / 0.02
 
 
