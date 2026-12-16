@@ -14,6 +14,7 @@ print("Calendar layer diagnostic starting")
 matrix = Matrix(width=WIDTH, height=HEIGHT, bit_depth=6)
 display = matrix.display
 display.brightness = 0.3
+print("Display auto_refresh:", display.auto_refresh)
 
 basic_palette = displayio.Palette(5)
 basic_palette[0] = 0x000000
@@ -97,6 +98,7 @@ def show_group(group, name, duration=5):
     display.root_group = displayio.Group()
     gc.collect()
     display.root_group = group
+    display.refresh()
     print(name)
     time.sleep(duration)
 
